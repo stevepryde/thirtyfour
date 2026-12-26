@@ -13,6 +13,10 @@ Documentation is available as the [Thirtyfour book](https://stevepryde.github.io
 If you are porting existing automation, start with the
 [Selenium and Playwright translation guide](https://stevepryde.github.io/thirtyfour/tools/selenium-playwright.html).
 
+## Why is it called "thirtyfour" ?
+
+Thirty-four (34) is the atomic number for the Selenium chemical element (Se) ⚛️.
+
 ## Features
 
 - All W3C WebDriver and WebElement methods supported
