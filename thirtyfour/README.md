@@ -15,7 +15,7 @@ If you are porting existing automation, start with the
 
 ## Why is it called "thirtyfour" ?
 
-Thirty-four (34) is the atomic number for the Selenium chemical element (Se) ⚛️.
+Thirty-four (34) is the atomic number for the Selenium chemical element (Se) ⚛️ — a nod to [Selenium](https://www.selenium.dev/), the popular WebDriver browser automation framework.
 
 ## Features
 
