@@ -7,6 +7,8 @@
 
 Thirtyfour is a Selenium / WebDriver library for Rust, for automated website UI testing.
 
+> **Using Blood?** See the official Blood port at [stevepryde/thirtyfour-blood](https://github.com/stevepryde/thirtyfour-blood) (with direct Chrome CDP by default, plus full WebDriver, BiDi, and CDP support).
+
 Documentation is available as the [Thirtyfour book](https://stevepryde.github.io/thirtyfour/),
 [llms.txt](https://stevepryde.github.io/thirtyfour/llms.txt), and
 [llms-full.txt](https://stevepryde.github.io/thirtyfour/llms-full.txt).
