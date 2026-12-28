@@ -6,6 +6,7 @@ use http::{
     HeaderValue, Request, Response,
     header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, USER_AGENT},
 };
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
 use url::Url;
 
@@ -147,6 +148,30 @@ pub(crate) mod null_client {
     }
 }
 
+/// Percent-decode a URL userinfo component (username or password).
+fn percent_decode_userinfo(encoded: &str) -> String {
+    percent_decode_str(encoded).decode_utf8_lossy().into_owned()
+}
+
+/// Remove URL userinfo from `url` and return decoded HTTP Basic credentials (`user:pass`).
+///
+/// [`Url::username`] / [`Url::password`] return percent-encoded values. HTTP Basic
+/// needs the decoded form, and the request URI must not still contain userinfo
+/// or clients such as reqwest will add a second `Authorization` header.
+fn take_decoded_basic_credentials(url: &mut Url) -> Option<String> {
+    let username = url.username();
+    let password = url.password();
+    if username.is_empty() && password.is_none() {
+        return None;
+    }
+
+    let user = percent_decode_userinfo(username);
+    let pass = password.map(percent_decode_userinfo).unwrap_or_default();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Some(format!("{user}:{pass}"))
+}
+
 #[tracing::instrument(skip_all)]
 pub(crate) async fn run_webdriver_cmd(
     client: &dyn HttpClient,
@@ -155,9 +180,10 @@ pub(crate) async fn run_webdriver_cmd(
     config: &WebDriverConfig,
 ) -> WebDriverResult<CmdResponse> {
     tracing::debug!("webdriver request: {request_data}");
-    let uri = server_url
+    let mut uri = server_url
         .join(&request_data.uri)
         .map_err(|e| WebDriverError::ParseError(format!("invalid url: {e}")))?;
+    let basic_credentials = take_decoded_basic_credentials(&mut uri);
     let mut builder = http::Request::builder()
         .method(request_data.method.clone())
         .uri(uri.as_str())
@@ -165,16 +191,11 @@ pub(crate) async fn run_webdriver_cmd(
         .header(CONTENT_TYPE, HeaderValue::from_static("application/json;charset=UTF-8"))
         .header(USER_AGENT, config.user_agent.clone());
 
-    // Authentication.
-    let url_username = server_url.username();
-    let url_password = server_url.password();
-    if !url_username.is_empty() || url_password.is_some() {
-        let base64_string = base64::prelude::BASE64_STANDARD.encode(format!(
-            "{}:{}",
-            url_username,
-            url_password.unwrap_or_default()
-        ));
-        builder = builder.header(AUTHORIZATION, format!("Basic {}", base64_string));
+    // Authentication. Userinfo was stripped from `uri` above so HTTP clients
+    // that auto-apply URL credentials (e.g. reqwest) do not send a second header.
+    if let Some(credentials) = basic_credentials {
+        let base64_string = base64::prelude::BASE64_STANDARD.encode(credentials);
+        builder = builder.header(AUTHORIZATION, format!("Basic {base64_string}"));
     }
 
     // Optional headers.
@@ -245,5 +266,196 @@ impl CmdResponse {
             .into_iter()
             .map(|x| WebElement::new(ElementId::from(x.id()), handle.clone()))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod cmd_auth_tests {
+    use super::*;
+    use crate::RequestData;
+    use http::Method;
+    use std::sync::Mutex;
+
+    struct CapturedRequest {
+        uri: String,
+        authorization: Vec<String>,
+    }
+
+    struct CapturingClient {
+        captured: Mutex<Option<CapturedRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for CapturingClient {
+        async fn send(&self, request: Request<Body<'_>>) -> WebDriverResult<Response<Bytes>> {
+            let authorization = request
+                .headers()
+                .get_all(AUTHORIZATION)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect();
+            *self.captured.lock().unwrap() = Some(CapturedRequest {
+                uri: request.uri().to_string(),
+                authorization,
+            });
+            Ok(Response::builder().status(200).body(Bytes::from(r#"{"value":null}"#)).unwrap())
+        }
+
+        async fn new(&self) -> Arc<dyn HttpClient> {
+            panic!("run_webdriver_cmd must not replace the client")
+        }
+    }
+
+    async fn send_cmd(server_url: &str) -> CapturedRequest {
+        let client = CapturingClient {
+            captured: Mutex::new(None),
+        };
+        run_webdriver_cmd(
+            &client,
+            &RequestData::new(Method::GET, "/status"),
+            &Url::parse(server_url).unwrap(),
+            &WebDriverConfig::default(),
+        )
+        .await
+        .unwrap();
+        client.captured.into_inner().unwrap().unwrap()
+    }
+
+    fn decoded_basic_auth(headers: &[String]) -> Vec<String> {
+        headers
+            .iter()
+            .map(|header| {
+                let encoded = header.strip_prefix("Basic ").expect("Basic scheme");
+                String::from_utf8(base64::prelude::BASE64_STANDARD.decode(encoded).unwrap())
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn assert_no_userinfo(uri: &str) {
+        let parsed = Url::parse(uri).unwrap();
+        assert_eq!(parsed.username(), "");
+        assert_eq!(parsed.password(), None);
+        assert!(!parsed.authority().contains('@'), "request URI still contains userinfo: {uri}");
+    }
+
+    #[test]
+    fn take_decoded_basic_credentials_strips_userinfo_and_decodes_password() {
+        let mut url = Url::parse("http://anna:p%40ss%2F1@grid.example/wd/hub").unwrap();
+        assert_eq!(take_decoded_basic_credentials(&mut url).as_deref(), Some("anna:p@ss/1"));
+        assert_eq!(url.as_str(), "http://grid.example/wd/hub");
+        assert_eq!(url.username(), "");
+        assert_eq!(url.password(), None);
+    }
+
+    #[test]
+    fn take_decoded_basic_credentials_decodes_username_and_password() {
+        let mut url = Url::parse("http://a%40nna:p%40ss%2F1@grid.example/").unwrap();
+        assert_eq!(take_decoded_basic_credentials(&mut url).as_deref(), Some("a@nna:p@ss/1"));
+        assert_eq!(url.as_str(), "http://grid.example/");
+    }
+
+    #[test]
+    fn take_decoded_basic_credentials_leaves_urls_without_userinfo_unchanged() {
+        let mut url = Url::parse("http://grid.example:4444/wd/hub").unwrap();
+        assert_eq!(take_decoded_basic_credentials(&mut url), None);
+        assert_eq!(url.as_str(), "http://grid.example:4444/wd/hub");
+    }
+
+    #[tokio::test]
+    async fn run_webdriver_cmd_sends_one_decoded_basic_auth_header_and_strips_userinfo() {
+        let captured = send_cmd("http://anna:p%40ss%2F1@grid.example:4444/").await;
+        assert_eq!(decoded_basic_auth(&captured.authorization), ["anna:p@ss/1"]);
+        assert_no_userinfo(&captured.uri);
+        assert_eq!(captured.uri, "http://grid.example:4444/status");
+    }
+
+    #[tokio::test]
+    async fn run_webdriver_cmd_sends_one_plain_basic_auth_header() {
+        let captured = send_cmd("http://anna:secret@grid.example:4444/").await;
+        assert_eq!(decoded_basic_auth(&captured.authorization), ["anna:secret"]);
+        assert_no_userinfo(&captured.uri);
+        assert_eq!(captured.uri, "http://grid.example:4444/status");
+    }
+
+    #[tokio::test]
+    async fn run_webdriver_cmd_omits_authorization_when_url_has_no_userinfo() {
+        let captured = send_cmd("http://grid.example:4444/").await;
+        assert!(captured.authorization.is_empty());
+        assert_eq!(captured.uri, "http://grid.example:4444/status");
+    }
+}
+
+#[cfg(all(feature = "reqwest", test))]
+mod reqwest_basic_auth_tests {
+    use super::*;
+    use crate::RequestData;
+    use http::Method;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    async fn capture_raw_request(login: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buf = [0; 4096];
+                let n = connection.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = connection.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            String::from_utf8_lossy(&request).into_owned()
+        });
+
+        let client = reqwest::Client::new();
+        let url = Url::parse(&format!("http://{login}@{addr}/")).unwrap();
+        // The toy server only exists to capture headers; the status code is irrelevant.
+        let _ = run_webdriver_cmd(
+            &client,
+            &RequestData::new(Method::GET, "/status"),
+            &url,
+            &WebDriverConfig::default(),
+        )
+        .await;
+
+        server.join().unwrap()
+    }
+
+    fn authorization_values(request: &str) -> Vec<String> {
+        request
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+            .map(|line| line.split_once(':').unwrap().1.trim().to_string())
+            .collect()
+    }
+
+    fn decode_basic(value: &str) -> String {
+        let encoded = value.strip_prefix("Basic ").expect("Basic scheme");
+        String::from_utf8(base64::prelude::BASE64_STANDARD.decode(encoded).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reqwest_sends_a_single_decoded_basic_authorization_header() {
+        for (login, expected) in
+            [("anna:secret", "anna:secret"), ("anna:p%40ss%2F1", "anna:p@ss/1")]
+        {
+            let request = capture_raw_request(login).await;
+            let auths = authorization_values(&request);
+            assert_eq!(auths.len(), 1, "expected one Authorization header, got:\n{request}");
+            assert_eq!(decode_basic(&auths[0]), expected);
+            let request_line = request.lines().next().unwrap();
+            assert!(
+                !request_line.contains('@'),
+                "request line still contains userinfo: {request_line}"
+            );
+        }
     }
 }
